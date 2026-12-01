@@ -68,20 +68,27 @@ def check_redirect_uris(uris, policy):
     for uri in uris:
         if not isinstance(uri, str) or not uri:
             return {"ok": False, "reason": "shape"}
-        if "#" in uri and "?" not in uri:
-            return {"ok": False, "reason": "fragment"}
-        if "*" in uri and uri.count("*") > 2:
-            return {"ok": False, "reason": "wildcard"}
         try:
             parts = urlsplit(uri)
         except ValueError:
             return {"ok": False, "reason": "shape"}
-        host = parts.hostname or ""
-        if not host:
-            return {"ok": False, "reason": "host"}
+        # Order is fixed: scheme, fragment, wildcard, host. First hit wins.
         if parts.scheme not in ("https", "http"):
             return {"ok": False, "reason": "scheme"}
-        if not any(host.endswith(name) for name in hosts):
+        if parts.scheme == "http" and not (
+            native and parts.hostname in LOOPBACK
+        ):
+            return {"ok": False, "reason": "scheme"}
+        if "#" in uri:
+            return {"ok": False, "reason": "fragment"}
+        if "*" in uri:
+            return {"ok": False, "reason": "wildcard"}
+        host = parts.hostname or ""
+        if not host:
+            return {"ok": False, "reason": "shape"}
+        if native and host in LOOPBACK:
+            continue
+        if not any(host == name for name in hosts):
             return {"ok": False, "reason": "host"}
     return {"ok": True, "reason": None}
 
@@ -98,6 +105,8 @@ def check_grant_types(grants, policy):
     for grant in grants:
         if not isinstance(grant, str):
             return {"ok": False, "reason": "grant"}
+    if not all(grant in allowed for grant in grants):
+        return {"ok": False, "reason": "grant"}
     if "implicit" in grants and "authorization_code" in grants:
         return {"ok": False, "reason": "combo"}
     return {"ok": True, "reason": None}
@@ -109,7 +118,7 @@ def derive_secret(client_id, salt):
         raise ValueError("client id must be a string")
     if not isinstance(salt, str) or not salt:
         raise ValueError("salt must be a string")
-    return hashlib.sha256((salt + ":" + client_id).encode("utf-8")).hexdigest()[:32]
+    return hashlib.sha256((client_id + ":" + salt).encode("utf-8")).hexdigest()[:32]
 
 
 def digest_client(client):
@@ -165,7 +174,7 @@ def register(request, policy, state):
         return _fail(verdict["reason"])
     grants = check_grant_types(meta["grant_types"], policy)
     if not grants["ok"]:
-        stats["registrations"] += 1
+        stats["refused"] += 1
         return _fail(grants["reason"])
     limit = policy.get("max_clients", 3)
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
@@ -174,12 +183,15 @@ def register(request, policy, state):
     if used > limit:
         stats["refused"] += 1
         return _fail("quota")
-    existing = None
+    existing = next(
+        (cid for cid, record in clients.items()
+         if record.get("software_id") == meta["software_id"]),
+        None,
+    )
     if existing is not None:
-        client = dict(clients[existing])
-        version = int(client.get("token_version", 0))
+        client = clients[existing]
+        version = int(client.get("token_version", 0)) + 1
         client["token_version"] = version
-        clients[existing] = client
         tokens[existing] = derive_secret(existing, "rat:%d" % version)
         stats["rotations"] += 1
         return {
